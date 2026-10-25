@@ -37,7 +37,7 @@ class LlamaPatcher:
         self.model_file = model_file
         self.mmproj_file = mmproj_file
         self.llama_kwargs = llama_kwargs
-        self.size = os.path.getsize(model_file) + (os.path.getsize(mmproj_file) if mmproj_file else 0)
+        self.size = estimate_vram_size(model_file, mmproj_file, n_gpu_layers, llama_kwargs["n_cpu_moe"])
         self.offload_device = torch.device("cpu")
         self.load_device = self.offload_device if n_gpu_layers == 0 else comfy.model_management.get_torch_device()
 

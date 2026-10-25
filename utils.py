@@ -1,10 +1,98 @@
 import os
 import re
+import struct
 import inspect
 import contextlib
 from rapidfuzz import process, fuzz
-from llama_cpp import llama_chat_format
+from llama_cpp import Llama, llama_chat_format
 from gguf import GGUFReader
+
+# GGUF value type -> struct format; 8 (string) and 9 (array) are variable length
+GGUF_SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+
+def gguf_tensor_sizes(path):
+    """
+    Reads only the GGUF header and returns {tensor_name: n_bytes}.
+    Sizes come from the data offsets, so no per-quant-type size table is needed.
+    GGUFReader parses every field into numpy arrays, which takes ~15s on a big vocab.
+    """
+    with open(path, "rb") as f:
+        def read(fmt):
+            return struct.unpack("<" + fmt, f.read(struct.calcsize(fmt)))[0]
+
+        def read_str():
+            return f.read(read("Q")).decode("utf-8")
+
+        def skip_value(vtype):
+            if vtype == 8:
+                f.seek(read("Q"), 1)
+            elif vtype == 9:
+                item_type, count = read("I"), read("Q")
+                if item_type in GGUF_SCALARS:
+                    f.seek(struct.calcsize(GGUF_SCALARS[item_type]) * count, 1)
+                else:
+                    for _ in range(count):
+                        skip_value(item_type)
+            else:
+                f.seek(struct.calcsize(GGUF_SCALARS[vtype]), 1)
+
+        if f.read(4) != b"GGUF":
+            raise ValueError(f"Not a GGUF file: {path}")
+        read("I")  # version
+        n_tensors, n_kv = read("Q"), read("Q")
+
+        alignment = 32
+        for _ in range(n_kv):
+            key = read_str()
+            vtype = read("I")
+            if key == "general.alignment":
+                alignment = read(GGUF_SCALARS[vtype])
+            else:
+                skip_value(vtype)
+
+        offsets = {}
+        for _ in range(n_tensors):
+            name = read_str()
+            f.seek(8 * read("I") + 4, 1)  # dims + ggml type
+            offsets[name] = read("Q")
+
+        data_start = -(-f.tell() // alignment) * alignment
+        data_size = os.path.getsize(path) - data_start
+
+    ordered = sorted(offsets.items(), key=lambda x: x[1])
+    ends = [o for _, o in ordered[1:]] + [data_size]
+    return {name: end - offset for (name, offset), end in zip(ordered, ends)}
+
+def estimate_vram_size(model_file, mmproj_file, n_gpu_layers, n_cpu_moe):
+    """
+    Bytes of weights llama.cpp puts on the GPU, mirroring its placement rules:
+    blocks >= n_layer + 1 - n_gpu_layers are offloaded (the +1 is the output layer),
+    token_embd stays on CPU (duplicated on GPU as output when tied),
+    and the expert tensors of the first n_cpu_moe blocks stay on CPU.
+    KV cache and compute buffers are left to ComfyUI's inference reserve.
+    """
+    if n_gpu_layers == 0:
+        return 0
+    sizes = gguf_tensor_sizes(model_file)
+    blocks = {name: int(m.group(1)) for name in sizes if (m := re.match(r"blk\.(\d+)\.", name))}
+    n_layer = max(blocks.values(), default=-1) + 1
+    first_gpu_block = 0 if n_gpu_layers < 0 else n_layer + 1 - n_gpu_layers
+    expert_regex = re.compile(r"blk\.\d+" + Llama.LLM_FFN_EXPS_REGEX.decode())
+
+    total = 0
+    for name, size in sizes.items():
+        if name in blocks:
+            on_gpu = blocks[name] >= first_gpu_block and not (blocks[name] < n_cpu_moe and expert_regex.match(name))
+        elif name == "token_embd.weight":
+            on_gpu = "output.weight" not in sizes
+        else:
+            on_gpu = True
+        if on_gpu:
+            total += size
+
+    if mmproj_file:
+        total += os.path.getsize(mmproj_file)
+    return total
 
 def get_chat_handler(model_path: str, mmproj_path: str, threshold: float = 70.0):
         """

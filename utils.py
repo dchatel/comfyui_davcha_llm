@@ -168,12 +168,32 @@ def get_chat_handler(model_path: str, mmproj_path: str, threshold: float = 70.0)
             kwargs["enable_thinking"] = False
 
         try:
-            return handler_cls(mmproj_path=mmproj_path, **kwargs)
+            handler = handler_cls(mmproj_path=mmproj_path, **kwargs)
         except TypeError as e:
             raise TypeError(
                 f"The matched handler '{handler_cls.__name__}' rejected the arguments. "
                 f"Is this truly a multimodal model? Details: {e}"
             )
+        always_add_bos(handler)
+        return handler
+
+def always_add_bos(handler):
+    """
+    MTMD handlers rebuild the whole prompt from position 0 on every call and compare it to the KV cache,
+    but llama_multimodal._mtmd_tokenize only adds BOS when the cache is empty (add_special = llama.n_tokens == 0).
+    The second call then starts without BOS, mismatches token 0 and re-evaluates the whole prompt.
+    Tokenize as if the cache were empty so BOS is always there.
+    """
+    original_tokenize = handler._mtmd_tokenize
+
+    def _mtmd_tokenize(llama, *args, **kwargs):
+        n_tokens, llama.n_tokens = llama.n_tokens, 0
+        try:
+            return original_tokenize(llama, *args, **kwargs)
+        finally:
+            llama.n_tokens = n_tokens
+
+    handler._mtmd_tokenize = _mtmd_tokenize
 
 def strip_via_fuzzy_tags(text: str, llm, threshold: float = 85.0) -> str:
     """

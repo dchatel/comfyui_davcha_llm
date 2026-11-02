@@ -12,10 +12,47 @@ from llama_cpp import Llama
 from comfy_api.latest import io
 from pathlib import Path
 import torch
+import json_repair
 import folder_paths
 import comfy.model_management
+from comfy_extras.nodes_textgen import TextGenerate
+from comfy_extras.nodes_post_processing import batch_images
 
 from .utils import *
+
+ENRICHER_SYSTEM = "You are a headless REST API server. You receive requests and output strictly valid JSON. You do not have a personality. You do not output markdown formatting. Output a single JSON object starting with {."
+ENRICHER_USER_INSTRUCTION = "Here is a prompt with some variables:\n{prompt}\n\n---\n\nWrite detailed visual descriptions for the following variables: {keys}. Ensure the generated values can be replaced in the prompt, ensuring grammatical correctness and semantic coherence. Ensure no details from the variables are missing. Minimum length per key > 0. Result in the following JSON format: {json_format}"
+
+def build_enricher_request(prompt, user_instruction):
+    keys = list(dict.fromkeys(re.findall(r'\{([^}]+)\}', prompt)))
+    p = user_instruction
+    p = p.replace("{keys}", str(keys))
+    p = p.replace("{json_format}", str({k: "" for k in keys}))
+    p = p.replace("{prompt}", prompt)
+    return keys, p
+
+def fill_enriched_prompt(prompt, keys, response):
+    j = json_repair.loads(response)
+    d = {}
+    if isinstance(j, list):
+        for item in j:
+            d.update(item)
+    else:
+        d = j
+    p = prompt
+    for k, v in d.items():
+        # find correct key
+        best_match = process.extractOne(
+            query=k,
+            choices=keys,
+            scorer=fuzz.partial_ratio
+        )
+        if best_match:
+            matched_key, *_ = best_match
+            p = p.replace(f"{{{matched_key}}}", "\n".join([str(x) for x in v]) if isinstance(v, list) else str(v))
+        else:
+            print(f"unmatched key: {k}")
+    return p
 
 # Standard GGML enum integer values: 1 = F16, 8 = Q8_0, 2 = Q4_0
 KV_CACHE_TYPES = {
@@ -300,8 +337,8 @@ class DavchaPromptEnricher(io.ComfyNode):
             category="davcha/llm",
             inputs=[
                 io.Custom("DavchaLLMModel").Input("llm"),
-                io.String.Input("system", multiline=True, dynamic_prompts=False, default="You are a headless REST API server. You receive requests and output strictly valid JSON. You do not have a personality. You do not output markdown formatting. Output a single JSON object starting with {."),
-                io.String.Input("user_instruction", multiline=True, dynamic_prompts=False, default="Here is a prompt with some variables:\n{prompt}\n\n---\n\nWrite detailed visual descriptions for the following variables: {keys}. Ensure the generated values can be replaced in the prompt, ensuring grammatical correctness and semantic coherence. Ensure no details from the variables are missing. Minimum length per key > 0. Result in the following JSON format: {json_format}"),
+                io.String.Input("system", multiline=True, dynamic_prompts=False, default=ENRICHER_SYSTEM),
+                io.String.Input("user_instruction", multiline=True, dynamic_prompts=False, default=ENRICHER_USER_INSTRUCTION),
                 io.String.Input("prompt", multiline=True, dynamic_prompts=False),
                 io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff),
                 io.Int.Input("max_tokens", min=1, default=512),
@@ -320,25 +357,19 @@ class DavchaPromptEnricher(io.ComfyNode):
     
     @classmethod
     def execute(cls, llm, system, user_instruction, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, force_json_output, images=None):
-        if not re.search(r'\{([^}]+)\}', prompt):
+        keys, p = build_enricher_request(prompt, user_instruction)
+        if not keys:
             return io.NodeOutput(prompt)
-        
-        m = re.findall(r'\{([^}]+)\}', prompt)
-        keys = {x: "" for x in m}
+
         json_format = {
             "type": "json_object",
             "schema": {
                 "type": "object",
-                "properties": {key:{"type":"string"} for key in m},
-                "required": m
+                "properties": {key:{"type":"string"} for key in keys},
+                "required": keys
             }
         }
 
-        p = user_instruction
-        p = p.replace("{keys}", str(list(keys.keys())))
-        p = p.replace("{json_format}", str(keys))
-        p = p.replace("{prompt}", prompt)
-        
         messages = [{"role": "system", "content": system or ""}] if system else []
         
         if images is not None:
@@ -378,27 +409,73 @@ class DavchaPromptEnricher(io.ComfyNode):
         groups = result['choices'][0]['message']['content']
         print(f'------------------\nLLM Response\n------------------\n\n{groups}\n\n------------------')
         groups = strip_via_fuzzy_tags(groups, llm)
-        
-        import json_repair
-        p = prompt
-        j = json_repair.loads(groups)
-        d = {}
-        if isinstance(j, list):
-            for item in j:
-                d.update(item)
-        else:
-            d = j
-        for k, v in d.items():
-            # find correct key
-            best_match = process.extractOne(
-                query=k,
-                choices=list(keys.keys()),
-                scorer=fuzz.partial_ratio
-            )
-            if best_match:
-                matched_key, *_ = best_match
-                p = p.replace(f"{{{matched_key}}}", "\n".join([str(x) for x in v]) if isinstance(v, list) else str(v))
-            else:
-                print(f"unmatched key: {k}")
-        
-        return io.NodeOutput(p)
+
+        return io.NodeOutput(fill_enriched_prompt(prompt, keys, groups))
+
+class DavchaTextGeneratePromptEnricher(TextGenerate):
+    """Prompt enricher running on a core CLIP text generation model (Gemma, Qwen, ...) instead of llama.cpp."""
+    @classmethod
+    def define_schema(cls):
+        parent_schema = super().define_schema()
+        inputs = [i for i in parent_schema.inputs if i.id not in ("clip", "prompt", "system_prompt")]
+        return io.Schema(
+            node_id="DavchaTextGeneratePromptEnricher",
+            display_name="Davcha Prompt Enricher (Generate Text)",
+            category="davcha/llm",
+            search_aliases=["prompt enrich", "prompt enhance", "LLM"],
+            inputs=[
+                io.Clip.Input("clip"),
+                io.String.Input("system_prompt", multiline=True, dynamic_prompts=False, default=ENRICHER_SYSTEM, tooltip="Ignored when the default template is not used."),
+                io.String.Input("user_instruction", multiline=True, dynamic_prompts=False, default=ENRICHER_USER_INSTRUCTION),
+                io.String.Input("prompt", multiline=True, dynamic_prompts=False),
+                *inputs,
+            ],
+            outputs=[
+                io.String.Output(display_name="enriched_prompt"),
+                io.String.Output(display_name="thinking"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, clip, system_prompt, user_instruction, prompt, max_length, sampling_mode, image=None, thinking=False, use_default_template=True, video=None, audio=None, mtp="auto") -> io.NodeOutput:
+        keys, request = build_enricher_request(prompt, user_instruction)
+        if not keys:
+            return io.NodeOutput(prompt, "")
+
+        # Qwen tokenizers read `images` and keep each image at its own size; the others ignore it and take the `image` batch
+        images = []
+        if isinstance(image, list):
+            images = image
+            image = batch_images(image)
+        elif image is not None:
+            images = [image[i:i + 1] for i in range(image.shape[0])]
+
+        # Same as TextGenerate.execute, which cannot forward `images`
+        mtp = {"off": False, "auto": True}.get(mtp, mtp)
+        tokens = clip.tokenize(request, image=image, images=images, skip_template=not use_default_template, min_length=1, thinking=thinking, video=video, audio=audio, system_prompt=system_prompt if use_default_template else "")
+
+        generated_ids = clip.generate(
+            tokens,
+            do_sample=sampling_mode.get("sampling_mode") == "on",
+            max_length=max_length,
+            temperature=sampling_mode.get("temperature", 1.0),
+            top_k=sampling_mode.get("top_k", 50),
+            top_p=sampling_mode.get("top_p", 1.0),
+            min_p=sampling_mode.get("min_p", 0.0),
+            repetition_penalty=sampling_mode.get("repetition_penalty", 1.0),
+            presence_penalty=sampling_mode.get("presence_penalty", 0.0),
+            seed=sampling_mode.get("seed", None),
+            mtp=mtp
+        )
+        generated_text = clip.decode(generated_ids)
+
+        # </think> ends reasoning; without one, reasoning opened by the output or prompt was cut off by max_length
+        reasoning, sep, text = generated_text.partition("</think>")
+        if not sep and not reasoning.lstrip().startswith("<think>"):
+            if isinstance(tokens, dict):
+                tokens = next(iter(tokens.values()))
+            prompt_ids = [t[0] for t in tokens[-1] if isinstance(t, tuple) and isinstance(t[0], int)]
+            if not request.rstrip().endswith("<think>") and not clip.decode(prompt_ids[-4:]).rstrip().endswith("<think>"):
+                reasoning, text = "", generated_text
+
+        return io.NodeOutput(fill_enriched_prompt(prompt, keys, text.strip()), reasoning.replace("<think>", "", 1).strip())

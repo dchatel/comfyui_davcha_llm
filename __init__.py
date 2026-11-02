@@ -7,6 +7,7 @@ class DavchaLLMExtension(ComfyExtension):
             DavchaLLMLoader,
             DavchaLLM,
             DavchaPromptEnricher,
+            DavchaTextGeneratePromptEnricher,
         ]
         
 async def comfy_entrypoint() -> DavchaLLMExtension:

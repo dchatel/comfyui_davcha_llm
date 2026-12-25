@@ -21,7 +21,7 @@ from comfy_extras.nodes_post_processing import batch_images
 from .utils import *
 
 ENRICHER_SYSTEM = "You are a headless REST API server. You receive requests and output strictly valid JSON. You do not have a personality. You do not output markdown formatting. Output a single JSON object starting with {."
-ENRICHER_USER_INSTRUCTION = "Here is a prompt with some concepts:\n{prompt}\n\n---\n\nWrite detailed visual descriptions for the following concepts: {keys}. Ensure the generated values can be replaced in the prompt, ensuring grammatical correctness and semantic coherence. Ensure no details from the concepts are missing. DO NOT repeat information already present in the prompt. Minimum length per key > 0. Result in the following JSON format: {json_format}"
+ENRICHER_USER_INSTRUCTION = "Here is a prompt with some variables:\n{prompt}\n\n---\n\nWrite detailed visual descriptions for the following variables: {keys}. Ensure the generated values can be replaced in the prompt, ensuring grammatical correctness and semantic coherence. Ensure no details from the variables are missing. DO NOT repeat information already present in the prompt. Minimum length per key > 0. Result in the following JSON format: {json_format}"
 
 def build_enricher_request(prompt, user_instruction):
     keys = list(dict.fromkeys(re.findall(r'\{([^}]+)\}', prompt)))

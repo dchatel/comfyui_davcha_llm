@@ -3,3 +3,6 @@ vLLM nodes for comfyui using llama-cpp-python
 
 Please install llama-cpp-python with cuda enabled.
 Can be found here for windows: [https://github.com/dougeeai/llama-cpp-python-wheels](https://github.com/JamePeng/llama-cpp-python/releases)
+
+
+When ComfyUI needs the VRAM, the GGUF model is suspended to pinned RAM (Windows + NVIDIA) and resumed from there with its context intact. This uses as much RAM as the model takes in VRAM. If RAM is short, the model is unloaded and reloaded from disk instead.

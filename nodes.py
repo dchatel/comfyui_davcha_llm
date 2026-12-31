@@ -281,6 +281,7 @@ class DavchaLLMLoader(io.ComfyNode):
             n_threads_batch=n_threads,
             offload_kqv=True,
             logits_all=False,
+            load_mode=llama_cpp.llama_load_mode.LLAMA_LOAD_MODE_NONE,  # the default maps the file, which also keeps the GPU weights in RAM
             verbose=False
         )
 

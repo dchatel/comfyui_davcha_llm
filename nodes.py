@@ -112,8 +112,10 @@ class LlamaPatcher:
     def partially_load(self, device, extra_memory, force_patch_weights=False):
         if self.model.llm is not None:
             return 0
-        chat_handler = get_chat_handler(self.model_file, self.mmproj_file) if self.mmproj_file else None
-        self.model.llm = Llama(model_path=self.model_file, chat_handler=chat_handler, **self.llama_kwargs)
+        llm = Llama(model_path=self.model_file, **self.llama_kwargs)
+        if self.mmproj_file:
+            llm.chat_handler = get_chat_handler(llm, self.model_file, self.mmproj_file)
+        self.model.llm = llm
         return self.size
 
     def partially_unload(self, device, memory_to_free):
@@ -313,20 +315,19 @@ class DavchaLLM(io.ComfyNode):
 
         llm = llm.load()
 
-        with disable_thinking_context(llm, enable_thinking):
-            result = llm.create_chat_completion(
-                seed=seed,
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                repeat_penalty=repeat_penalty,
-                response_format=response_format,
-            )
-        
-        result = strip_via_fuzzy_tags(result['choices'][0]['message']['content'], llm)
-        
+        result = chat(
+            llm,
+            messages,
+            enable_thinking,
+            response_format=response_format,
+            seed=seed,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repeat_penalty=repeat_penalty,
+        )
+
         return io.NodeOutput(result)
 
 class DavchaPromptEnricher(io.ComfyNode):
@@ -395,20 +396,19 @@ class DavchaPromptEnricher(io.ComfyNode):
             )
 
         llm = llm.load()
-        with disable_thinking_context(llm, enable_thinking):
-            result = llm.create_chat_completion(
-                seed=seed,
-                messages=messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                repeat_penalty=repeat_penalty,
-                response_format=json_format if force_json_output else None,
-            )
-        groups = result['choices'][0]['message']['content']
+        groups = chat(
+            llm,
+            messages,
+            enable_thinking,
+            response_format=json_format if force_json_output else None,
+            seed=seed,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repeat_penalty=repeat_penalty,
+        )
         print(f'------------------\nLLM Response\n------------------\n\n{groups}\n\n------------------')
-        groups = strip_via_fuzzy_tags(groups, llm)
 
         return io.NodeOutput(fill_enriched_prompt(prompt, keys, groups))
 

@@ -2,9 +2,10 @@ import os
 import re
 import struct
 import inspect
-import contextlib
+from functools import partial
 from rapidfuzz import process, fuzz
 from llama_cpp import Llama, llama_chat_format
+from llama_cpp.llama_multimodal import GenericMTMDChatHandler
 from gguf import GGUFReader
 
 # GGUF value type -> struct format; 8 (string) and 9 (array) are variable length
@@ -94,7 +95,44 @@ def estimate_vram_size(model_file, mmproj_file, n_gpu_layers, n_cpu_moe):
         total += os.path.getsize(mmproj_file)
     return total
 
-def get_chat_handler(model_path: str, mmproj_path: str, threshold: float = 70.0):
+class GGUFChatHandler(GenericMTMDChatHandler):
+    """Multimodal handler rendering the chat template stored in the GGUF."""
+    DEFAULT_SYSTEM_MESSAGE = None  # added in front of an empty system prompt, which Qwen3.5 templates reject
+
+    def __init__(self, mmproj_path):
+        super().__init__(chat_format=None, mmproj_path=mmproj_path, verbose=False, extra_template_arguments={"add_vision_id": True})
+        always_add_bos(self)
+
+    def _prepare_media_messages(self, messages, *, llama=None):
+        messages, media_items = super()._prepare_media_messages(messages, llama=llama)
+        # Prompts refer to "Picture N"; Qwen4 dropped the add_vision_id option that wrote these labels
+        label_images = "<|image_pad|>" in self.chat_format and "add_vision_id" not in self.chat_format
+        # Gemma templates only know the "image" type
+        rename_images = "image_url" not in self.chat_format
+        n_images = 0
+        prepared = []
+        for message in messages:
+            if isinstance(message["content"], list):
+                content = []
+                for item in message["content"]:
+                    if item["type"] == "image_url":
+                        n_images += 1
+                        if label_images:
+                            content.append({"type": "text", "text": f"Picture {n_images}: "})
+                        if rename_images:
+                            item = {"type": "image"}
+                    content.append(item)
+                message = {**message, "content": content}
+            prepared.append(message)
+        return prepared, media_items
+
+def get_chat_handler(llm, model_path: str, mmproj_path: str):
+    """Uses the chat template of the GGUF, or guesses a llama-cpp-python handler when there is none."""
+    if "tokenizer.chat_template" in llm.metadata:
+        return GGUFChatHandler(mmproj_path)
+    return guess_chat_handler(model_path, mmproj_path)
+
+def guess_chat_handler(model_path: str, mmproj_path: str, threshold: float = 70.0):
         """
         Dynamically extracts multimodal chat handlers and uses RapidFuzz to map 
         the model filename to the handler, respecting **kwargs and inheritance.
@@ -245,92 +283,43 @@ def strip_via_fuzzy_tags(text: str, llm, threshold: float = 85.0) -> str:
 
     return text
 
-@contextlib.contextmanager
-def disable_thinking_context(llm, enable_thinking):
-    """
-    Dynamically intercepts prompt generation to bypass reasoning blocks safely.
-    Works across Jinja templates and hardcoded Multimodal Python handlers without breaking the token ledger.
-    """
-    if enable_thinking:
-        yield
-        return
-        
-    handler = getattr(llm, "chat_handler", None)
-    if not handler:
-        yield
-        return
-        
-    # 1. Patch Jinja-based handlers (Text models)
-    handler_template = getattr(handler, "template", None)
-    if handler_template and isinstance(handler_template, str):
-        handler.template = "{% set enable_thinking = false %}\n" + handler_template
+# Tags closing the reasoning block in the chat templates: Qwen and most others, Gemma 4
+REASONING_END_TAGS = ("</think>", "<channel|>", "</thought>")
 
-    # 2. Extract the bypass block for Multimodal handlers
-    template = llm.metadata.get("tokenizer.chat_template", "")
-    
-    # Regex hunts for exactly what the model creator defined: 
-    # e.g., {%- if not enable_thinking... -%}{{- '<|channel>thought\n<channel|>' -}}
-    match = re.search(r'if not enable_thinking.*?\{\{-?\s*[\'"]([^\'"]+)[\'"]\s*-?\}\}', template, re.DOTALL | re.IGNORECASE)
-    
-    if match:
-        empty_block = match.group(1).replace('\\n', '\n')
-        print(f"[DavchaLLM] Extracted thought bypass block: {repr(empty_block)}")
-    else:
-        # Robust inference fallback if the regex fails to find the toggle
-        if "<channel|>" in template or "<channel>" in template or "Gemma" in type(handler).__name__:
-            # specific fix for Gemma 4 / HauhauCS
-            empty_block = "<|channel|>thought\n<channel|>"
-        elif "</thought>" in template:
-            empty_block = "<thought>\n</thought>\n"
-        else:
-            empty_block = "<think>\n</think>\n"
-        print(f"[DavchaLLM] Inferred thought bypass block: {repr(empty_block)}")
+def set_thinking(llm, enable_thinking):
+    """Passes enable_thinking to the chat template. Returns False when the GGUF template is not the one in use."""
+    if llm.chat_handler is not None:
+        llm.chat_handler.extra_template_arguments["enable_thinking"] = enable_thinking
+        return isinstance(llm.chat_handler, GGUFChatHandler)
 
-    # 3. Patch Multimodal handlers (Vision models) BEFORE the ledger is created!
-    original_m2p = getattr(handler, "messages_to_prompt", None)
-    
-    if original_m2p:
-        def patched_m2p(*args, **kwargs):
-            # Call original to format the user's prompt and extract images
-            result = original_m2p(*args, **kwargs)
-            
-            # Tokenize our dynamically found bypass block
-            think_tokens = llm.tokenize(empty_block.encode('utf-8'), special=True)
-            bos_id = llm.token_bos()
-            if bos_id != -1 and len(think_tokens) > 0 and think_tokens[0] == bos_id:
-                think_tokens = think_tokens[1:]
-                
-            # Safely inject the tokens/string at the end of the prompt sequence
-            # The handler will now build its ledger based on this modified sequence natively!
-            if isinstance(result, tuple):
-                prompt = result[0]
-                if isinstance(prompt, list):
-                    prompt = list(prompt) + list(think_tokens)
-                elif isinstance(prompt, str):
-                    prompt = prompt + empty_block
-                return (prompt, *result[1:])
-            else:
-                prompt = result
-                if isinstance(prompt, list):
-                    prompt = list(prompt) + list(think_tokens)
-                elif isinstance(prompt, str):
-                    prompt = prompt + empty_block
-                return prompt
-                
-        # Assign the patch directly to the instance
-        handler.messages_to_prompt = patched_m2p
+    if llm.chat_format != "chat_template.default":
+        return False
+    # create_chat_completion has no way to pass template variables, so register the same formatter with the variable bound
+    token_text = lambda token: llm._model.token_get_text(token) if token != -1 else ""
+    formatter = llama_chat_format.Jinja2ChatFormatter(
+        template=llm.metadata["tokenizer.chat_template"],
+        eos_token=token_text(llm.token_eos()),
+        bos_token=token_text(llm.token_bos()),
+        stop_token_ids=[t for t in (llm.token_eos(), llm._model.token_eot()) if t != -1],
+    )
+    llm._chat_handlers[llm.chat_format] = llama_chat_format.chat_formatter_to_chat_completion_handler(partial(formatter, enable_thinking=enable_thinking))
+    return True
 
+def chat(llm, messages, enable_thinking, response_format=None, **kwargs):
+    """Runs a chat completion and returns the answer without its reasoning."""
+    # A grammar constrains the output from its first token, which leaves no room for reasoning
+    if not set_thinking(llm, enable_thinking and response_format is None):
+        result = llm.create_chat_completion(messages=messages, response_format=response_format, **kwargs)
+        return strip_via_fuzzy_tags(result["choices"][0]["message"]["content"], llm)
+
+    # Qwen4 closes its reasoning with a special token, which llama-cpp-python hides by default
+    llm.detokenize = partial(llm.detokenize, special=True)
     try:
-        # Yield back to the execution block (which calls create_chat_completion)
-        yield
+        result = llm.create_chat_completion(messages=messages, response_format=response_format, **kwargs)
     finally:
-        # Safely restore everything back to its original state for the next generation
-        if handler_template and isinstance(handler_template, str):
-            handler.template = handler_template
-            
-        if original_m2p:
-            # Deleting the instance attribute cleanly restores the original Class method
-            try:
-                del handler.messages_to_prompt
-            except AttributeError:
-                pass
+        del llm.detokenize
+    text = result["choices"][0]["message"]["content"]
+    for tag in REASONING_END_TAGS:
+        if tag in llm.metadata["tokenizer.chat_template"] and tag in text:
+            return text.rpartition(tag)[2].strip()
+    return text

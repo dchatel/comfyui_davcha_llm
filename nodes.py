@@ -1,6 +1,8 @@
+import contextlib
 import multiprocessing
 import os
 import re
+import sys
 import json
 import base64
 from io import BytesIO
@@ -18,6 +20,7 @@ import comfy.model_management
 from comfy_extras.nodes_textgen import TextGenerate
 from comfy_extras.nodes_post_processing import batch_images
 
+from .cuda_suspend import SuspendableBuffers
 from .utils import *
 
 ENRICHER_SYSTEM = "You are a headless REST API server. You receive requests and output strictly valid JSON. You do not have a personality. You do not output markdown formatting. Output a single JSON object starting with {."
@@ -65,11 +68,25 @@ class LlamaModel:
     def __init__(self):
         self.llm = None
 
+    def close(self):
+        if self.llm is not None:
+            self.llm.close()
+            self.llm = None
+
+    def __del__(self, is_finalizing=sys.is_finalizing):
+        # Llama sits in reference cycles: without this, a model dropped by ComfyUI keeps its memory until the next garbage collection
+        if not is_finalizing():
+            self.close()
+
 class LlamaPatcher:
-    """Minimal patcher so comfy.model_management can load and unload the llama.cpp model like any other model."""
+    """
+    Minimal patcher so comfy.model_management can load and unload the llama.cpp model like any other model.
+    Unloading suspends the model to RAM when possible, which keeps its context and makes the next load much faster.
+    """
     def __init__(self, model_file, mmproj_file, n_gpu_layers, llama_kwargs):
         # Stable object tracked by LoadedModel; the Llama instance inside is created and freed on demand
         self.model = LlamaModel()
+        self.buffers = SuspendableBuffers()
         self.parent = None
         self.model_file = model_file
         self.mmproj_file = mmproj_file
@@ -78,18 +95,24 @@ class LlamaPatcher:
         self.offload_device = torch.device("cpu")
         self.load_device = self.offload_device if n_gpu_layers == 0 else comfy.model_management.get_torch_device()
 
-    def load(self):
+    @contextlib.contextmanager
+    def loaded(self):
         comfy.model_management.load_models_gpu([self])
-        return self.model.llm
+        # Running the model can still allocate GPU buffers (mmproj, larger compute buffers)
+        with self.buffers.capture():
+            yield self.model.llm
+
+    def on_gpu(self):
+        return self.model.llm is not None and not self.buffers.suspended
 
     def model_size(self):
         return self.size
 
     def loaded_size(self):
-        return self.size if self.model.llm is not None else 0
+        return self.size if self.on_gpu() else 0
 
     def current_loaded_device(self):
-        return self.load_device if self.model.llm is not None else self.offload_device
+        return self.load_device if self.on_gpu() else self.offload_device
 
     def model_dtype(self):
         return None
@@ -110,19 +133,24 @@ class LlamaPatcher:
         return 0
 
     def partially_load(self, device, extra_memory, force_patch_weights=False):
-        if self.model.llm is not None:
+        if self.on_gpu():
             return 0
-        chat_handler = get_chat_handler(self.model_file, self.mmproj_file) if self.mmproj_file else None
-        self.model.llm = Llama(model_path=self.model_file, chat_handler=chat_handler, **self.llama_kwargs)
+        if self.buffers.suspended:
+            self.buffers.resume()
+            return self.size
+        with self.buffers.capture():
+            llm = Llama(model_path=self.model_file, **self.llama_kwargs)
+            if self.mmproj_file:
+                llm.chat_handler = get_chat_handler(llm, self.model_file, self.mmproj_file)
+            self.model.llm = llm
         return self.size
 
     def partially_unload(self, device, memory_to_free):
         return 0
 
     def detach(self, unpatch_all=True):
-        if unpatch_all and self.model.llm is not None:
-            self.model.llm.close()
-            self.model.llm = None
+        if unpatch_all and self.on_gpu() and not self.buffers.suspend():
+            self.model.close()
         return self.model
 
 class DavchaLLMLoader(io.ComfyNode):
@@ -253,6 +281,7 @@ class DavchaLLMLoader(io.ComfyNode):
             n_threads_batch=n_threads,
             offload_kqv=True,
             logits_all=False,
+            load_mode=llama_cpp.llama_load_mode.LLAMA_LOAD_MODE_NONE,  # the default maps the file, which also keeps the GPU weights in RAM
             verbose=False
         )
 
@@ -311,22 +340,20 @@ class DavchaLLM(io.ComfyNode):
 
         response_format = json.loads(response_format) if response_format.strip() != "" else None
 
-        llm = llm.load()
-
-        with disable_thinking_context(llm, enable_thinking):
-            result = llm.create_chat_completion(
+        with llm.loaded() as llm:
+            result = chat(
+                llm,
+                messages,
+                enable_thinking,
+                response_format=response_format,
                 seed=seed,
-                messages=messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
                 repeat_penalty=repeat_penalty,
-                response_format=response_format,
             )
-        
-        result = strip_via_fuzzy_tags(result['choices'][0]['message']['content'], llm)
-        
+
         return io.NodeOutput(result)
 
 class DavchaPromptEnricher(io.ComfyNode):
@@ -394,21 +421,20 @@ class DavchaPromptEnricher(io.ComfyNode):
                 {"role": "user", "content": p}
             )
 
-        llm = llm.load()
-        with disable_thinking_context(llm, enable_thinking):
-            result = llm.create_chat_completion(
+        with llm.loaded() as llm:
+            groups = chat(
+                llm,
+                messages,
+                enable_thinking,
+                response_format=json_format if force_json_output else None,
                 seed=seed,
-                messages=messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
                 repeat_penalty=repeat_penalty,
-                response_format=json_format if force_json_output else None,
             )
-        groups = result['choices'][0]['message']['content']
         print(f'------------------\nLLM Response\n------------------\n\n{groups}\n\n------------------')
-        groups = strip_via_fuzzy_tags(groups, llm)
 
         return io.NodeOutput(fill_enriched_prompt(prompt, keys, groups))
 

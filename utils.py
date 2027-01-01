@@ -2,6 +2,8 @@ import os
 import re
 import struct
 import inspect
+import threading
+import comfy.model_management
 from functools import partial
 from rapidfuzz import process, fuzz
 from llama_cpp import Llama, llama_chat_format
@@ -305,20 +307,41 @@ def set_thinking(llm, enable_thinking):
     llm._chat_handlers[llm.chat_format] = llama_chat_format.chat_formatter_to_chat_completion_handler(partial(formatter, enable_thinking=enable_thinking))
     return True
 
+def complete(llm, **kwargs):
+    """Returns the text of a chat completion, and stops it when the user cancels the prompt in ComfyUI."""
+    # llama-cpp-python only clears these after reading the images, where a leftover abort makes the next request fail
+    llm._native_abort_flag.value = False
+    llm._abort_event.clear()
+    done = threading.Event()
+
+    def watch():
+        # Keep aborting until the completion returns: it clears the abort once the images are read
+        while not done.wait(0.05):
+            if comfy.model_management.processing_interrupted():
+                llm.abort()
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        return llm.create_chat_completion(**kwargs)["choices"][0]["message"]["content"]
+    finally:
+        done.set()
+        watcher.join()
+        # Replaces the error raised when reading an image is aborted
+        comfy.model_management.throw_exception_if_processing_interrupted()
+
 def chat(llm, messages, enable_thinking, response_format=None, **kwargs):
     """Runs a chat completion and returns the answer without its reasoning."""
     # A grammar constrains the output from its first token, which leaves no room for reasoning
     if not set_thinking(llm, enable_thinking and response_format is None):
-        result = llm.create_chat_completion(messages=messages, response_format=response_format, **kwargs)
-        return strip_via_fuzzy_tags(result["choices"][0]["message"]["content"], llm)
+        return strip_via_fuzzy_tags(complete(llm, messages=messages, response_format=response_format, **kwargs), llm)
 
     # Qwen4 closes its reasoning with a special token, which llama-cpp-python hides by default
     llm.detokenize = partial(llm.detokenize, special=True)
     try:
-        result = llm.create_chat_completion(messages=messages, response_format=response_format, **kwargs)
+        text = complete(llm, messages=messages, response_format=response_format, **kwargs)
     finally:
         del llm.detokenize
-    text = result["choices"][0]["message"]["content"]
     for tag in REASONING_END_TAGS:
         if tag in llm.metadata["tokenizer.chat_template"] and tag in text:
             return text.rpartition(tag)[2].strip()

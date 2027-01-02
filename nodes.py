@@ -26,6 +26,35 @@ from .utils import *
 ENRICHER_SYSTEM = "You are a headless REST API server. You receive requests and output strictly valid JSON. You do not have a personality. You do not output markdown formatting. Output a single JSON object starting with {."
 ENRICHER_USER_INSTRUCTION = "Here is a prompt with some variables:\n{prompt}\n\n---\n\nWrite detailed visual descriptions for the following variables: {keys}. Ensure the generated values can be replaced in the prompt, ensuring grammatical correctness and semantic coherence. Ensure no details from the variables are missing. DO NOT repeat information already present in the prompt. Minimum length per key > 0. Result in the following JSON format: {json_format}"
 
+VIDEO_FPS = 24
+VIDEO_SAMPLE_FPS = 2
+VIDEO_MAX_FRAMES = 32
+VIDEO_FRAME_PIXELS = 384 * 384
+
+def image_item(image, max_pixels=None):
+    """Chat message item holding one [H, W, C] image as PNG, reduced to max_pixels."""
+    array = (image*255).clamp(0, 255).byte().cpu().numpy()
+    pil_img = Image.fromarray(array, mode="RGB")
+    if max_pixels is not None and pil_img.width * pil_img.height > max_pixels:
+        scale = (max_pixels / (pil_img.width * pil_img.height)) ** 0.5
+        pil_img = pil_img.resize((max(1, int(pil_img.width * scale)), max(1, int(pil_img.height * scale))), Image.LANCZOS)
+    buf = BytesIO()
+    pil_img.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    return {'type': 'image_url', 'image_url': {'url': f"data:image/png;base64,{b64}"}}
+
+def video_items(frames):
+    """Chat message items for an image batch: sampled frames, each preceded by its time."""
+    total = frames.shape[0]
+    indices = range(0, total, VIDEO_FPS // VIDEO_SAMPLE_FPS)
+    if len(indices) > VIDEO_MAX_FRAMES:
+        indices = [round(i * (total - 1) / (VIDEO_MAX_FRAMES - 1)) for i in range(VIDEO_MAX_FRAMES)]
+    items = []
+    for i in indices:
+        items.append({'type': 'text', 'text': f"<{i / VIDEO_FPS:.1f} seconds>"})
+        items.append({**image_item(frames[i], VIDEO_FRAME_PIXELS), 'video_frame': True})
+    return items
+
 def build_enricher_request(prompt, user_instruction):
     keys = list(dict.fromkeys(re.findall(r'\{([^}]+)\}', prompt)))
     p = user_instruction
@@ -306,6 +335,7 @@ class DavchaLLM(io.ComfyNode):
                 io.Boolean.Input("enable_thinking", default=True),
                 io.String.Input("response_format", multiline=True, dynamic_prompts=False, default=""),
                 io.Image.Input("images", optional=True),
+                io.Image.Input("videos", optional=True, tooltip=f"Video frames as image batch, assumed to be {VIDEO_FPS} FPS. Sent as {VIDEO_SAMPLE_FPS} small timestamped images per second, {VIDEO_MAX_FRAMES} at most."),
             ],
             outputs=[
                 io.String.Output()
@@ -313,19 +343,21 @@ class DavchaLLM(io.ComfyNode):
         )
     
     @classmethod
-    def execute(cls, llm, system, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, response_format, images=None):
-        if images is not None:
+    def execute(cls, llm, system, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, response_format, images=None, videos=None):
+        if images is not None or videos is not None:
             content = []
-            if not isinstance(images, list):
-                images = [images]
-            for image in images:
-                array = (image[0]*255).clamp(0, 255).byte().cpu().numpy()
-                pil_img = Image.fromarray(array, mode="RGB")
-                buf = BytesIO()
-                pil_img.save(buf, format="PNG")
-                b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-                content.append({'type': 'image_url', 'image_url': {'url': f"data:image/png;base64,{b64}"}})
-            
+            if images is not None:
+                if not isinstance(images, list):
+                    images = [images]
+                for image in images:
+                    content.append(image_item(image[0]))
+            if videos is not None:
+                if not isinstance(videos, list):
+                    videos = [videos]
+                for i, video in enumerate(videos, 1):
+                    content.append({'type': 'text', 'text': f"<Video {i}>: "})
+                    content.extend(video_items(video))
+
             content.append({'type': 'text', 'text': prompt})
 
             messages = [
@@ -404,12 +436,7 @@ class DavchaPromptEnricher(io.ComfyNode):
             if not isinstance(images, list):
                 images = [images]
             for image in images:
-                array = (image[0]*255).clamp(0, 255).byte().cpu().numpy()
-                pil_img = Image.fromarray(array, mode="RGB")
-                buf = BytesIO()
-                pil_img.save(buf, format="PNG")
-                b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-                content.append({'type': 'image_url', 'image_url': {'url': f"data:image/png;base64,{b64}"}})
+                content.append(image_item(image[0]))
             
             content.append({'type': 'text', 'text': p})
 

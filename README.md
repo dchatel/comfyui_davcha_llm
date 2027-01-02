@@ -5,3 +5,5 @@ Please install llama-cpp-python with cuda enabled.
 Can be found here for windows: [https://github.com/JamePeng/llama-cpp-python/releases](https://github.com/JamePeng/llama-cpp-python/releases)
 
 When ComfyUI needs the VRAM, the GGUF model is suspended to pinned RAM (Windows + NVIDIA) and resumed from there with its context intact. This uses as much RAM as the model takes in VRAM. If RAM is short, the model is unloaded and reloaded from disk instead.
+
+`DavchaLLM` accepts videos as image batches, assumed to be 24 FPS. It sends 2 small timestamped images per second, 32 at most, so a long video is sampled more sparsely. Prompts can refer to `<Video 1>`. Each image takes up to about 150 tokens of `n_ctx`. Audio is not read.

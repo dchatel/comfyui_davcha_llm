@@ -335,7 +335,7 @@ class DavchaLLM(io.ComfyNode):
                 io.Boolean.Input("enable_thinking", default=True),
                 io.String.Input("response_format", multiline=True, dynamic_prompts=False, default=""),
                 io.Image.Input("images", optional=True),
-                io.Image.Input("videos", optional=True, tooltip=f"Video frames as image batch, assumed to be {VIDEO_FPS} FPS. Sent as {VIDEO_SAMPLE_FPS} small timestamped images per second, {VIDEO_MAX_FRAMES} at most."),
+                io.Autogrow.Input("videos", optional=True, template=io.Autogrow.TemplateNames(io.Image.Input("video", tooltip=f"Video frames as image batch, assumed to be {VIDEO_FPS} FPS. Sent as {VIDEO_SAMPLE_FPS} small timestamped images per second, {VIDEO_MAX_FRAMES} at most."), names=[f"video{i}" for i in range(1, 101)], min=0)),
             ],
             outputs=[
                 io.String.Output()
@@ -343,20 +343,18 @@ class DavchaLLM(io.ComfyNode):
         )
     
     @classmethod
-    def execute(cls, llm, system, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, response_format, images=None, videos=None):
-        if images is not None or videos is not None:
+    def execute(cls, llm, system, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, response_format, images=None, videos: io.Autogrow.Type = None):
+        videos = [v for v in (videos or {}).values() if v is not None]
+        if images is not None or videos:
             content = []
             if images is not None:
                 if not isinstance(images, list):
                     images = [images]
                 for image in images:
                     content.append(image_item(image[0]))
-            if videos is not None:
-                if not isinstance(videos, list):
-                    videos = [videos]
-                for i, video in enumerate(videos, 1):
-                    content.append({'type': 'text', 'text': f"<Video {i}>: "})
-                    content.extend(video_items(video))
+            for i, video in enumerate(videos, 1):
+                content.append({'type': 'text', 'text': f"<Video {i}>: "})
+                content.extend(video_items(video))
 
             content.append({'type': 'text', 'text': prompt})
 

@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import json
+import weakref
 import base64
 from io import BytesIO
 from PIL import Image
@@ -17,14 +18,45 @@ import torch
 import json_repair
 import folder_paths
 import comfy.model_management
-from comfy_extras.nodes_textgen import TextGenerate
-from comfy_extras.nodes_post_processing import batch_images
+from comfy_extras.nodes_textgen import TextGenerateV2
 
 from .cuda_suspend import SuspendableBuffers
 from .utils import *
 
 ENRICHER_SYSTEM = "You are a headless REST API server. You receive requests and output strictly valid JSON. You do not have a personality. You do not output markdown formatting. Output a single JSON object starting with {."
 ENRICHER_USER_INSTRUCTION = "Here is a prompt with some variables:\n{prompt}\n\n---\n\nWrite detailed visual descriptions for the following variables: {keys}. Ensure the generated values can be replaced in the prompt, ensuring grammatical correctness and semantic coherence. Ensure no details from the variables are missing. DO NOT repeat information already present in the prompt. Minimum length per key > 0. Result in the following JSON format: {json_format}"
+
+VIDEO_FPS = 24
+VIDEO_SAMPLE_FPS = 2
+VIDEO_MAX_FRAMES = 32
+VIDEO_FRAME_PIXELS = 384 * 384
+
+def image_item(image, max_pixels=None):
+    """Chat message item holding one [H, W, C] image as PNG, reduced to max_pixels."""
+    array = (image*255).clamp(0, 255).byte().cpu().numpy()
+    pil_img = Image.fromarray(array, mode="RGB")
+    if max_pixels is not None and pil_img.width * pil_img.height > max_pixels:
+        scale = (max_pixels / (pil_img.width * pil_img.height)) ** 0.5
+        pil_img = pil_img.resize((max(1, int(pil_img.width * scale)), max(1, int(pil_img.height * scale))), Image.LANCZOS)
+    buf = BytesIO()
+    pil_img.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    return {'type': 'image_url', 'image_url': {'url': f"data:image/png;base64,{b64}"}}
+
+def video_items(frames):
+    """Chat message items for an image batch: sampled frames, each preceded by its time."""
+    total = frames.shape[0]
+    indices = range(0, total, VIDEO_FPS // VIDEO_SAMPLE_FPS)
+    if len(indices) > VIDEO_MAX_FRAMES:
+        indices = [round(i * (total - 1) / (VIDEO_MAX_FRAMES - 1)) for i in range(VIDEO_MAX_FRAMES)]
+    items = []
+    for i in indices:
+        items.append({'type': 'text', 'text': f"<{i / VIDEO_FPS:.1f} seconds>"})
+        items.append({**image_item(frames[i], VIDEO_FRAME_PIXELS), 'video_frame': True})
+    return items
+
+def images_input():
+    return io.Autogrow.Input("images", optional=True, template=io.Autogrow.TemplateNames(io.Image.Input("image"), names=[f"image{i}" for i in range(1, 51)], min=0))
 
 def build_enricher_request(prompt, user_instruction):
     keys = list(dict.fromkeys(re.findall(r'\{([^}]+)\}', prompt)))
@@ -83,6 +115,8 @@ class LlamaPatcher:
     Minimal patcher so comfy.model_management can load and unload the llama.cpp model like any other model.
     Unloading suspends the model to RAM when possible, which keeps its context and makes the next load much faster.
     """
+    last_used = None # weak reference, the workflow owns the model
+
     def __init__(self, model_file, mmproj_file, n_gpu_layers, llama_kwargs):
         # Stable object tracked by LoadedModel; the Llama instance inside is created and freed on demand
         self.model = LlamaModel()
@@ -97,6 +131,7 @@ class LlamaPatcher:
 
     @contextlib.contextmanager
     def loaded(self):
+        LlamaPatcher.last_used = weakref.ref(self)
         comfy.model_management.load_models_gpu([self])
         # Running the model can still allocate GPU buffers (mmproj, larger compute buffers)
         with self.buffers.capture():
@@ -305,7 +340,8 @@ class DavchaLLM(io.ComfyNode):
                 io.Float.Input("repeat_penalty", min=0.5, max=2.0, default=1.2),
                 io.Boolean.Input("enable_thinking", default=True),
                 io.String.Input("response_format", multiline=True, dynamic_prompts=False, default=""),
-                io.Image.Input("images", optional=True),
+                images_input(),
+                io.Autogrow.Input("videos", optional=True, template=io.Autogrow.TemplateNames(io.Image.Input("video", tooltip=f"Video frames as image batch, assumed to be {VIDEO_FPS} FPS. Sent as {VIDEO_SAMPLE_FPS} small timestamped images per second, {VIDEO_MAX_FRAMES} at most."), names=[f"video{i}" for i in range(1, 101)], min=0)),
             ],
             outputs=[
                 io.String.Output()
@@ -313,19 +349,15 @@ class DavchaLLM(io.ComfyNode):
         )
     
     @classmethod
-    def execute(cls, llm, system, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, response_format, images=None):
-        if images is not None:
-            content = []
-            if not isinstance(images, list):
-                images = [images]
-            for image in images:
-                array = (image[0]*255).clamp(0, 255).byte().cpu().numpy()
-                pil_img = Image.fromarray(array, mode="RGB")
-                buf = BytesIO()
-                pil_img.save(buf, format="PNG")
-                b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-                content.append({'type': 'image_url', 'image_url': {'url': f"data:image/png;base64,{b64}"}})
-            
+    def execute(cls, llm, system, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, response_format, images: io.Autogrow.Type = None, videos: io.Autogrow.Type = None):
+        videos = [v for v in (videos or {}).values() if v is not None]
+        images = [image for batch in (images or {}).values() if batch is not None for image in batch]
+        if images or videos:
+            content = [image_item(image) for image in images]
+            for i, video in enumerate(videos, 1):
+                content.append({'type': 'text', 'text': f"<Video {i}>: "})
+                content.extend(video_items(video))
+
             content.append({'type': 'text', 'text': prompt})
 
             messages = [
@@ -375,7 +407,7 @@ class DavchaPromptEnricher(io.ComfyNode):
                 io.Float.Input("repeat_penalty", min=0.5, max=2.0, default=1.2, step=0.01),
                 io.Boolean.Input("enable_thinking", default=True),
                 io.Boolean.Input("force_json_output", default=True),
-                io.Image.Input("images", optional=True),
+                images_input(),
             ],
             outputs=[
                 io.String.Output()
@@ -383,7 +415,7 @@ class DavchaPromptEnricher(io.ComfyNode):
         )
     
     @classmethod
-    def execute(cls, llm, system, user_instruction, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, force_json_output, images=None):
+    def execute(cls, llm, system, user_instruction, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, force_json_output, images: io.Autogrow.Type = None):
         keys, p = build_enricher_request(prompt, user_instruction)
         if not keys:
             return io.NodeOutput(prompt)
@@ -399,17 +431,11 @@ class DavchaPromptEnricher(io.ComfyNode):
 
         messages = [{"role": "system", "content": system or ""}] if system else []
         
-        if images is not None:
+        images = [image for batch in (images or {}).values() if batch is not None for image in batch]
+        if images:
             content = []
-            if not isinstance(images, list):
-                images = [images]
             for image in images:
-                array = (image[0]*255).clamp(0, 255).byte().cpu().numpy()
-                pil_img = Image.fromarray(array, mode="RGB")
-                buf = BytesIO()
-                pil_img.save(buf, format="PNG")
-                b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-                content.append({'type': 'image_url', 'image_url': {'url': f"data:image/png;base64,{b64}"}})
+                content.append(image_item(image))
             
             content.append({'type': 'text', 'text': p})
 
@@ -438,12 +464,15 @@ class DavchaPromptEnricher(io.ComfyNode):
 
         return io.NodeOutput(fill_enriched_prompt(prompt, keys, groups))
 
-class DavchaTextGeneratePromptEnricher(TextGenerate):
+class DavchaTextGeneratePromptEnricher(TextGenerateV2):
     """Prompt enricher running on a core CLIP text generation model (Gemma, Qwen, ...) instead of llama.cpp."""
     @classmethod
     def define_schema(cls):
         parent_schema = super().define_schema()
-        inputs = [i for i in parent_schema.inputs if i.id not in ("clip", "prompt", "system_prompt")]
+        inputs = [i for i in parent_schema.inputs if i.id not in ("clip", "prompt", "system_prompt", "model_state")]
+        # Optional widgets come last, which keeps seed before presence_penalty as in the workflows saved with TextGenerate
+        sampling_on = next(i for i in inputs if i.id == "sampling_mode").options[0]
+        next(i for i in sampling_on.inputs if i.id == "presence_penalty").optional = True
         return io.Schema(
             node_id="DavchaTextGeneratePromptEnricher",
             display_name="Davcha Prompt Enricher (Generate Text)",
@@ -463,45 +492,9 @@ class DavchaTextGeneratePromptEnricher(TextGenerate):
         )
 
     @classmethod
-    def execute(cls, clip, system_prompt, user_instruction, prompt, max_length, sampling_mode, image=None, thinking=False, use_default_template=True, video=None, audio=None, mtp="auto") -> io.NodeOutput:
+    def execute(cls, clip, user_instruction, prompt, **kwargs) -> io.NodeOutput:
         keys, request = build_enricher_request(prompt, user_instruction)
         if not keys:
             return io.NodeOutput(prompt, "")
-
-        # Qwen tokenizers read `images` and keep each image at its own size; the others ignore it and take the `image` batch
-        images = []
-        if isinstance(image, list):
-            images = image
-            image = batch_images(image)
-        elif image is not None:
-            images = [image[i:i + 1] for i in range(image.shape[0])]
-
-        # Same as TextGenerate.execute, which cannot forward `images`
-        mtp = {"off": False, "auto": True}.get(mtp, mtp)
-        tokens = clip.tokenize(request, image=image, images=images, skip_template=not use_default_template, min_length=1, thinking=thinking, video=video, audio=audio, system_prompt=system_prompt if use_default_template else "")
-
-        generated_ids = clip.generate(
-            tokens,
-            do_sample=sampling_mode.get("sampling_mode") == "on",
-            max_length=max_length,
-            temperature=sampling_mode.get("temperature", 1.0),
-            top_k=sampling_mode.get("top_k", 50),
-            top_p=sampling_mode.get("top_p", 1.0),
-            min_p=sampling_mode.get("min_p", 0.0),
-            repetition_penalty=sampling_mode.get("repetition_penalty", 1.0),
-            presence_penalty=sampling_mode.get("presence_penalty", 0.0),
-            seed=sampling_mode.get("seed", None),
-            mtp=mtp
-        )
-        generated_text = clip.decode(generated_ids)
-
-        # </think> ends reasoning; without one, reasoning opened by the output or prompt was cut off by max_length
-        reasoning, sep, text = generated_text.partition("</think>")
-        if not sep and not reasoning.lstrip().startswith("<think>"):
-            if isinstance(tokens, dict):
-                tokens = next(iter(tokens.values()))
-            prompt_ids = [t[0] for t in tokens[-1] if isinstance(t, tuple) and isinstance(t[0], int)]
-            if not request.rstrip().endswith("<think>") and not clip.decode(prompt_ids[-4:]).rstrip().endswith("<think>"):
-                reasoning, text = "", generated_text
-
-        return io.NodeOutput(fill_enriched_prompt(prompt, keys, text.strip()), reasoning.replace("<think>", "", 1).strip())
+        text, thinking, _ = super().execute(clip, request, **kwargs).args
+        return io.NodeOutput(fill_enriched_prompt(prompt, keys, text), thinking)

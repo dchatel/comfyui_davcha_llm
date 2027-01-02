@@ -102,13 +102,15 @@ class GGUFChatHandler(GenericMTMDChatHandler):
     DEFAULT_SYSTEM_MESSAGE = None  # added in front of an empty system prompt, which Qwen3.5 templates reject
 
     def __init__(self, mmproj_path):
-        super().__init__(chat_format=None, mmproj_path=mmproj_path, verbose=False, extra_template_arguments={"add_vision_id": True})
+        super().__init__(chat_format=None, mmproj_path=mmproj_path, verbose=False)
         always_add_bos(self)
 
     def _prepare_media_messages(self, messages, *, llama=None):
         messages, media_items = super()._prepare_media_messages(messages, llama=llama)
-        # Prompts refer to "Picture N"; Qwen4 dropped the add_vision_id option that wrote these labels
-        label_images = "<|image_pad|>" in self.chat_format and "add_vision_id" not in self.chat_format
+        # Prompts refer to "Picture N". The add_vision_id option of Qwen templates would also count video frames, and Qwen4 dropped it
+        label_images = "<|image_pad|>" in self.chat_format
+        # Without labels, Gemma 4 mistakes video frames for the pictures
+        label_images = label_images or any(item.get("video_frame") for m in messages if isinstance(m["content"], list) for item in m["content"])
         # Gemma templates only know the "image" type
         rename_images = "image_url" not in self.chat_format
         n_images = 0
@@ -118,8 +120,8 @@ class GGUFChatHandler(GenericMTMDChatHandler):
                 content = []
                 for item in message["content"]:
                     if item["type"] == "image_url":
-                        n_images += 1
-                        if label_images:
+                        if label_images and not item.get("video_frame"):
+                            n_images += 1
                             content.append({"type": "text", "text": f"Picture {n_images}: "})
                         if rename_images:
                             item = {"type": "image"}

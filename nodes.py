@@ -26,6 +26,9 @@ from .utils import *
 ENRICHER_SYSTEM = "You are a headless REST API server. You receive requests and output strictly valid JSON. You do not have a personality. You do not output markdown formatting. Output a single JSON object starting with {."
 ENRICHER_USER_INSTRUCTION = "Here is a prompt with some variables:\n{prompt}\n\n---\n\nWrite detailed visual descriptions for the following variables: {keys}. Ensure the generated values can be replaced in the prompt, ensuring grammatical correctness and semantic coherence. Ensure no details from the variables are missing. DO NOT repeat information already present in the prompt. Minimum length per key > 0. Result in the following JSON format: {json_format}"
 
+def images_input():
+    return io.Autogrow.Input("images", optional=True, template=io.Autogrow.TemplateNames(io.Image.Input("image"), names=[f"image{i}" for i in range(1, 51)], min=0))
+
 def build_enricher_request(prompt, user_instruction):
     keys = list(dict.fromkeys(re.findall(r'\{([^}]+)\}', prompt)))
     p = user_instruction
@@ -305,7 +308,7 @@ class DavchaLLM(io.ComfyNode):
                 io.Float.Input("repeat_penalty", min=0.5, max=2.0, default=1.2),
                 io.Boolean.Input("enable_thinking", default=True),
                 io.String.Input("response_format", multiline=True, dynamic_prompts=False, default=""),
-                io.Image.Input("images", optional=True),
+                images_input(),
             ],
             outputs=[
                 io.String.Output()
@@ -313,13 +316,12 @@ class DavchaLLM(io.ComfyNode):
         )
     
     @classmethod
-    def execute(cls, llm, system, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, response_format, images=None):
-        if images is not None:
+    def execute(cls, llm, system, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, response_format, images: io.Autogrow.Type = None):
+        images = [image for batch in (images or {}).values() if batch is not None for image in batch]
+        if images:
             content = []
-            if not isinstance(images, list):
-                images = [images]
             for image in images:
-                array = (image[0]*255).clamp(0, 255).byte().cpu().numpy()
+                array = (image*255).clamp(0, 255).byte().cpu().numpy()
                 pil_img = Image.fromarray(array, mode="RGB")
                 buf = BytesIO()
                 pil_img.save(buf, format="PNG")
@@ -375,7 +377,7 @@ class DavchaPromptEnricher(io.ComfyNode):
                 io.Float.Input("repeat_penalty", min=0.5, max=2.0, default=1.2, step=0.01),
                 io.Boolean.Input("enable_thinking", default=True),
                 io.Boolean.Input("force_json_output", default=True),
-                io.Image.Input("images", optional=True),
+                images_input(),
             ],
             outputs=[
                 io.String.Output()
@@ -383,7 +385,7 @@ class DavchaPromptEnricher(io.ComfyNode):
         )
     
     @classmethod
-    def execute(cls, llm, system, user_instruction, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, force_json_output, images=None):
+    def execute(cls, llm, system, user_instruction, prompt, seed, max_tokens, temperature, top_p, top_k, repeat_penalty, enable_thinking, force_json_output, images: io.Autogrow.Type = None):
         keys, p = build_enricher_request(prompt, user_instruction)
         if not keys:
             return io.NodeOutput(prompt)
@@ -399,12 +401,11 @@ class DavchaPromptEnricher(io.ComfyNode):
 
         messages = [{"role": "system", "content": system or ""}] if system else []
         
-        if images is not None:
+        images = [image for batch in (images or {}).values() if batch is not None for image in batch]
+        if images:
             content = []
-            if not isinstance(images, list):
-                images = [images]
             for image in images:
-                array = (image[0]*255).clamp(0, 255).byte().cpu().numpy()
+                array = (image*255).clamp(0, 255).byte().cpu().numpy()
                 pil_img = Image.fromarray(array, mode="RGB")
                 buf = BytesIO()
                 pil_img.save(buf, format="PNG")

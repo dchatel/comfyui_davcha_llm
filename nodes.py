@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import json
+import weakref
 import base64
 from io import BytesIO
 from PIL import Image
@@ -83,6 +84,8 @@ class LlamaPatcher:
     Minimal patcher so comfy.model_management can load and unload the llama.cpp model like any other model.
     Unloading suspends the model to RAM when possible, which keeps its context and makes the next load much faster.
     """
+    last_used = None # weak reference, the workflow owns the model
+
     def __init__(self, model_file, mmproj_file, n_gpu_layers, llama_kwargs):
         # Stable object tracked by LoadedModel; the Llama instance inside is created and freed on demand
         self.model = LlamaModel()
@@ -97,6 +100,7 @@ class LlamaPatcher:
 
     @contextlib.contextmanager
     def loaded(self):
+        LlamaPatcher.last_used = weakref.ref(self)
         comfy.model_management.load_models_gpu([self])
         # Running the model can still allocate GPU buffers (mmproj, larger compute buffers)
         with self.buffers.capture():
